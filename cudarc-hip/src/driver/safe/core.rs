@@ -845,6 +845,22 @@ impl CudaStream {
         self.begin_capture_common()
     }
 
+    /// Resume an arena-backed capture that an end of capture split into graphs: allocations
+    /// continue at `offset` of `arena`, so buffers the earlier graphs wrote stay valid for the
+    /// later ones. The overflow flag of the earlier parts is kept.
+    pub fn resume_capture_arena(
+        &self,
+        arena: Arc<CudaSlice<u8>>,
+        offset: usize,
+    ) -> Result<(), DriverError> {
+        *self.inner.ctx.capture_arena.lock().unwrap() = Some(arena);
+        self.inner
+            .ctx
+            .capture_arena_offset
+            .store(offset, Ordering::Relaxed);
+        self.begin_capture_common()
+    }
+
     /// Bump offset consumed from the active capture arena, for sizing it.
     pub fn capture_arena_consumed(&self) -> usize {
         self.inner.ctx.capture_arena_offset.load(Ordering::Relaxed)
