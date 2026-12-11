@@ -93,7 +93,8 @@ __device__ __forceinline__ int __vsub4(int a, int b) {
   int r = 0;
   #pragma unroll
   for (int i = 0; i < 4; i++) {
-    r |= (int)(u8a[i] - u8b[i]) << (8 * i);
+    // Masked: a negative difference would otherwise set every higher byte.
+    r |= ((u8a[i] - u8b[i]) & 0xFF) << (8 * i);
   }
   return r;
 }
