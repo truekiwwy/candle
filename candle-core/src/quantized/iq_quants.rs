@@ -1,7 +1,8 @@
 //! The ggml i-quants (IQ1_S to IQ4_XS): block layouts and exact dequantization, ported from
-//! llama.cpp `ggml-quants.c`. They are load-only: `QTensor::quantize` refuses them, GPU
-//! backends refuse them (dequantize or repack first), and the CPU dot products dequantize
-//! each block.
+//! llama.cpp `ggml-quants.c`. They are load-only: `QTensor::quantize` refuses them. CUDA and HIP
+//! storage take IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS blocks as they are, for callers that bring their
+//! own kernels, and refuse the others (dequantize or repack first). On the CPU those four dot
+//! integer weights with the Q8 activation blocks (AVX2 on x86); the others dequantize each block.
 
 use super::iq_grids::*;
 use super::k_quants::{BlockQ8K, BlockQ8_0, GgmlType, QK_K};
@@ -95,6 +96,33 @@ pub struct BlockIQ4xs {
     pub(crate) qs: [u8; QK_K / 2],
 }
 const _: () = assert!(std::mem::size_of::<BlockIQ4xs>() == 136);
+
+/// `sum(grid[j] * q8[j])` over 8 values, negated where bit `j` of `signs` is set.
+fn signed_dot(grid: &[u8; 8], signs: u8, q8: &[i8]) -> i32 {
+    grid.iter()
+        .zip(q8)
+        .enumerate()
+        .map(|(j, (&g, &q))| {
+            let v = g as i32 * q as i32;
+            if signs & (1 << j) != 0 {
+                -v
+            } else {
+                v
+            }
+        })
+        .sum()
+}
+
+/// `sum(kvalues[lo nibble] * q8[j] + kvalues[hi nibble] * q8[j + 16])` over 16 packed bytes.
+fn iq4_dot(qs: &[u8], q8: &[i8]) -> i32 {
+    qs.iter()
+        .enumerate()
+        .map(|(j, &q)| {
+            KVALUES_IQ4NL[(q & 0xf) as usize] as i32 * q8[j] as i32
+                + KVALUES_IQ4NL[(q >> 4) as usize] as i32 * q8[j + 16] as i32
+        })
+        .sum()
+}
 
 /// `y[j] = d * grid[j]`, negated where bit `j` of `signs` is set.
 fn signed_grid(y: &mut [f32], d: f32, grid: &[u8], signs: u8) {
@@ -193,7 +221,53 @@ impl BlockIQ3xxs {
     }
 }
 
+impl BlockIQ3xxs {
+    fn int_dot(&self, y: &BlockQ8K) -> f32 {
+        let (qs, scales_and_signs) = self.qs.split_at(QK_K / 4);
+        let mut bsum = 0i32;
+        for (ib, q8) in y.qs.chunks_exact(32).enumerate() {
+            let aux = u32::from_le_bytes(scales_and_signs[4 * ib..4 * ib + 4].try_into().unwrap());
+            let qs = &qs[8 * ib..8 * ib + 8];
+            let sumi: i32 = q8
+                .chunks_exact(8)
+                .enumerate()
+                .map(|(l, q8)| {
+                    let grid = grid_pair(
+                        IQ3XXS_GRID[qs[2 * l] as usize],
+                        IQ3XXS_GRID[qs[2 * l + 1] as usize],
+                    );
+                    signed_dot(&grid, KSIGNS_IQ2XS[(aux >> (7 * l)) as usize & 127], q8)
+                })
+                .sum();
+            bsum += sumi * (2 * (aux >> 28) as i32 + 1);
+        }
+        0.25 * self.d.to_f32() * y.d * bsum as f32
+    }
+}
+
 impl BlockIQ3s {
+    fn int_dot(&self, y: &BlockQ8K) -> f32 {
+        let mut bsum = 0i32;
+        for (ib, q8) in y.qs.chunks_exact(32).enumerate() {
+            let s = (self.scales[ib / 2] >> (4 * (ib % 2))) & 0xf;
+            let qh = self.qh[ib] as usize;
+            let qs = &self.qs[8 * ib..8 * ib + 8];
+            let sumi: i32 = q8
+                .chunks_exact(8)
+                .enumerate()
+                .map(|(l, q8)| {
+                    let grid = grid_pair(
+                        IQ3S_GRID[qs[2 * l] as usize | ((qh << (8 - 2 * l)) & 256)],
+                        IQ3S_GRID[qs[2 * l + 1] as usize | ((qh << (7 - 2 * l)) & 256)],
+                    );
+                    signed_dot(&grid, self.signs[4 * ib + l], q8)
+                })
+                .sum();
+            bsum += sumi * (1 + 2 * s as i32);
+        }
+        self.d.to_f32() * y.d * bsum as f32
+    }
+
     fn dequant(&self, y: &mut [f32]) {
         let d = self.d.to_f32();
         for (ib, y) in y.chunks_exact_mut(32).enumerate() {
@@ -261,6 +335,10 @@ impl BlockIQ1m {
 }
 
 impl BlockIQ4nl {
+    fn int_dot(&self, y: &BlockQ8_0) -> f32 {
+        self.d.to_f32() * y.d.to_f32() * iq4_dot(&self.qs, &y.qs) as f32
+    }
+
     fn dequant(&self, y: &mut [f32]) {
         let d = self.d.to_f32();
         let (lo, hi) = y.split_at_mut(QK4_NL / 2);
@@ -272,6 +350,19 @@ impl BlockIQ4nl {
 }
 
 impl BlockIQ4xs {
+    fn int_dot(&self, y: &BlockQ8K) -> f32 {
+        let bsum: i32 =
+            y.qs.chunks_exact(32)
+                .enumerate()
+                .map(|(ib, q8)| {
+                    let ls = ((self.scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf) as i32
+                        | (((self.scales_h >> (2 * ib)) & 3) as i32) << 4;
+                    iq4_dot(&self.qs[16 * ib..16 * ib + 16], q8) * (ls - 32)
+                })
+                .sum();
+        self.d.to_f32() * y.d * bsum as f32
+    }
+
     fn dequant(&self, y: &mut [f32]) {
         let d = self.d.to_f32();
         for (ib, y) in y.chunks_exact_mut(32).enumerate() {
@@ -289,6 +380,47 @@ impl BlockIQ4xs {
 
 macro_rules! iq_ggml_type {
     ($block:ty, $dtype:ident, $blck:expr, $vec_dot:ty) => {
+        iq_ggml_type!(@impl $block, $dtype, $blck, $vec_dot);
+
+        impl $block {
+            fn vec_dot_any(n: usize, xs: &[Self], ys: &[$vec_dot]) -> f32 {
+                let (mut x, mut y) = ([0f32; $blck], [0f32; $blck]);
+                let mut sum = 0f32;
+                for (xb, yb) in xs.iter().zip(ys).take(n / $blck) {
+                    xb.dequant(&mut x);
+                    <$vec_dot>::to_float(std::slice::from_ref(yb), &mut y);
+                    sum += x.iter().zip(&y).map(|(a, b)| a * b).sum::<f32>();
+                }
+                sum
+            }
+
+            fn vec_dot_fast(n: usize, xs: &[Self], ys: &[$vec_dot]) -> f32 {
+                Self::vec_dot_any(n, xs, ys)
+            }
+        }
+    };
+    ($block:ty, $dtype:ident, $blck:expr, $vec_dot:ty, avx = $avx:ident) => {
+        iq_ggml_type!(@impl $block, $dtype, $blck, $vec_dot);
+
+        impl $block {
+            fn vec_dot_any(n: usize, xs: &[Self], ys: &[$vec_dot]) -> f32 {
+                xs.iter()
+                    .zip(ys)
+                    .take(n / $blck)
+                    .map(|(x, y)| x.int_dot(y))
+                    .sum()
+            }
+
+            fn vec_dot_fast(n: usize, xs: &[Self], ys: &[$vec_dot]) -> f32 {
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if super::k_quants::has_avx2_fma() {
+                    return unsafe { super::avx::$avx(n, xs, ys) };
+                }
+                Self::vec_dot_any(n, xs, ys)
+            }
+        }
+    };
+    (@impl $block:ty, $dtype:ident, $blck:expr, $vec_dot:ty) => {
         impl GgmlType for $block {
             const DTYPE: GgmlDType = GgmlDType::$dtype;
             const BLCK_SIZE: usize = $blck;
@@ -308,18 +440,11 @@ macro_rules! iq_ggml_type {
             }
 
             fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-                Self::vec_dot_unopt(n, xs, ys)
+                Self::vec_dot_fast(n, xs, ys)
             }
 
             fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-                let (mut x, mut y) = ([0f32; $blck], [0f32; $blck]);
-                let mut sum = 0f32;
-                for (xb, yb) in xs.iter().zip(ys).take(n / $blck) {
-                    xb.dequant(&mut x);
-                    <$vec_dot>::to_float(std::slice::from_ref(yb), &mut y);
-                    sum += x.iter().zip(&y).map(|(a, b)| a * b).sum::<f32>();
-                }
-                sum
+                Self::vec_dot_any(n, xs, ys)
             }
         }
     };
@@ -328,15 +453,28 @@ macro_rules! iq_ggml_type {
 iq_ggml_type!(BlockIQ2xxs, IQ2XXS, QK_K, BlockQ8K);
 iq_ggml_type!(BlockIQ2xs, IQ2XS, QK_K, BlockQ8K);
 iq_ggml_type!(BlockIQ2s, IQ2S, QK_K, BlockQ8K);
-iq_ggml_type!(BlockIQ3xxs, IQ3XXS, QK_K, BlockQ8K);
-iq_ggml_type!(BlockIQ3s, IQ3S, QK_K, BlockQ8K);
+iq_ggml_type!(
+    BlockIQ3xxs,
+    IQ3XXS,
+    QK_K,
+    BlockQ8K,
+    avx = vec_dot_iq3xxs_q8k
+);
+iq_ggml_type!(BlockIQ3s, IQ3S, QK_K, BlockQ8K, avx = vec_dot_iq3s_q8k);
 iq_ggml_type!(BlockIQ1s, IQ1S, QK_K, BlockQ8K);
 iq_ggml_type!(BlockIQ1m, IQ1M, QK_K, BlockQ8K);
-iq_ggml_type!(BlockIQ4nl, IQ4NL, QK4_NL, BlockQ8_0);
-iq_ggml_type!(BlockIQ4xs, IQ4XS, QK_K, BlockQ8K);
+iq_ggml_type!(
+    BlockIQ4nl,
+    IQ4NL,
+    QK4_NL,
+    BlockQ8_0,
+    avx = vec_dot_iq4nl_q8_0
+);
+iq_ggml_type!(BlockIQ4xs, IQ4XS, QK_K, BlockQ8K, avx = vec_dot_iq4xs_q8k);
 
 #[cfg(test)]
 mod tests {
+    use super::GgmlType;
     use crate::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
     use crate::{Device, Module, Result, Tensor};
     use std::borrow::Cow;
@@ -409,7 +547,17 @@ mod tests {
     #[test]
     fn i_quant_matmul_matches_the_dequantized_weights() -> Result<()> {
         let dev = Device::Cpu;
-        let x = Tensor::randn(0f32, 1f32, (3, 256), &dev)?;
+        // Fixed activations: the CPU device ignores `set_seed`, so `randn` made the test flaky.
+        let mut lcg = 0xac7_u64;
+        let values: Vec<f32> = (0..3 * 256)
+            .map(|_| {
+                lcg = lcg
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (lcg >> 40) as f32 / (1u32 << 23) as f32 - 1.0
+            })
+            .collect();
+        let x = Tensor::from_vec(values, (3, 256), &dev)?;
         for (dtype, _, _) in REFERENCE {
             let w = iq_tensor(dtype, 4)?;
             let reference = x.matmul(&w.dequantize(&dev)?.t()?)?;
@@ -421,6 +569,106 @@ mod tests {
                 .sqrt();
             let norm = reference.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
             // The activations go through Q8_K (Q8_0 for IQ4_NL): about 1% relative error.
+            assert!(
+                err / norm < 0.02,
+                "{dtype:?}: relative error {}",
+                err / norm
+            );
+        }
+        Ok(())
+    }
+
+    /// The SIMD and the integer dot products agree, and both match the dequantized weights.
+    #[test]
+    fn i_quant_dot_products_agree() -> Result<()> {
+        fn check<T: GgmlType>(blocks: &[T], x: &[f32]) -> Result<()> {
+            let n = x.len();
+            let mut q8 = vec![T::VecDotType::zeros(); n / T::VecDotType::BLCK_SIZE];
+            T::VecDotType::from_float(x, &mut q8);
+            let fast = T::vec_dot(n, blocks, &q8);
+            let int = T::vec_dot_unopt(n, blocks, &q8);
+            let mut w = vec![0f32; n];
+            T::to_float(blocks, &mut w);
+            let mut y = vec![0f32; n];
+            T::VecDotType::to_float(&q8, &mut y);
+            let exact: f32 = w.iter().zip(&y).map(|(a, b)| a * b).sum();
+            let scale = w.iter().zip(&y).map(|(a, b)| (a * b).abs()).sum::<f32>();
+            assert!(
+                (fast - int).abs() <= 1e-5 * scale,
+                "{:?}: {fast} vs {int}",
+                T::DTYPE
+            );
+            assert!(
+                (int - exact).abs() <= 1e-5 * scale,
+                "{:?}: {int} vs {exact}",
+                T::DTYPE
+            );
+            Ok(())
+        }
+        let x: Vec<f32> = (0..1024)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0)
+            .collect();
+        let blocks =
+            |dtype: GgmlDType| -> Vec<u8> { (0..4).flat_map(|_| random_row(dtype)).collect() };
+        fn cast<T: GgmlType>(bytes: &[u8]) -> Vec<T> {
+            let mut out = vec![T::zeros(); bytes.len() / std::mem::size_of::<T>()];
+            assert_eq!(out.len() * std::mem::size_of::<T>(), bytes.len());
+            // SAFETY: the i-quant blocks are `repr(C)` plain-data structs and `out` holds exactly
+            // `bytes.len()` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out.as_mut_ptr() as *mut u8,
+                    bytes.len(),
+                )
+            };
+            out
+        }
+        let iq3xxs = blocks(GgmlDType::IQ3XXS);
+        check::<super::BlockIQ3xxs>(&cast(&iq3xxs), &x)?;
+        let iq3s = blocks(GgmlDType::IQ3S);
+        check::<super::BlockIQ3s>(&cast(&iq3s), &x)?;
+        let iq4nl = blocks(GgmlDType::IQ4NL);
+        check::<super::BlockIQ4nl>(&cast(&iq4nl), &x)?;
+        let iq4xs = blocks(GgmlDType::IQ4XS);
+        check::<super::BlockIQ4xs>(&cast(&iq4xs), &x)?;
+        Ok(())
+    }
+
+    /// The vec_dot fallback of `indexed_gemv` reads each pair's own expert: every row gets its
+    /// own block scale, so a wrong expert or row shows up as a large error.
+    #[test]
+    fn indexed_gemv_reads_the_routed_experts() -> Result<()> {
+        let (experts, n_out, k) = (3, 4, 256);
+        let dev = Device::Cpu;
+        for dtype in [GgmlDType::IQ3XXS, GgmlDType::IQ4XS] {
+            let mut data = Vec::new();
+            for r in 0..experts * n_out {
+                let mut row = random_row(dtype);
+                let scale = half::f16::from_f32(0.01 * (r + 1) as f32).to_le_bytes();
+                for block in row.chunks_exact_mut(dtype.type_size()) {
+                    block[..2].copy_from_slice(&scale);
+                }
+                data.extend(row);
+            }
+            let storage = QStorage::from_data(Cow::Owned(data), &dev, dtype)?;
+            let w = QTensor::new(storage, (experts, n_out, k))?;
+            let values: Vec<f32> = (0..2 * k)
+                .map(|i| ((i * 29 % 61) as f32 - 30.0) / 9.0)
+                .collect();
+            let x = Tensor::from_vec(values, (2, 1, k), &dev)?;
+            let ids = Tensor::new(&[[2u32, 0], [1, 2]], &dev)?;
+            let got = w.indexed_gemv(&x, &ids)?.expect("served on the CPU");
+            let wd = w.dequantize(&dev)?;
+            let mut want = Vec::new();
+            for (t, pair) in [[2usize, 0], [1, 2]].iter().enumerate() {
+                for &e in pair {
+                    want.push(x.get(t)?.matmul(&wd.get(e)?.t()?)?);
+                }
+            }
+            let want = Tensor::cat(&want, 0)?.reshape((2, 2, n_out))?;
+            let err = (&got - &want)?.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
+            let norm = want.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
             assert!(
                 err / norm < 0.02,
                 "{dtype:?}: relative error {}",

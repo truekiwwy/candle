@@ -1,3 +1,5 @@
+use super::iq_grids::{IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
+use super::iq_quants::{BlockIQ3s, BlockIQ3xxs, BlockIQ4nl, BlockIQ4xs};
 use super::k_quants::{
     BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0, QK8_0, QK_K,
 };
@@ -666,4 +668,129 @@ pub(crate) unsafe fn vec_dot_q8k_q8k(n: usize, xs: &[BlockQ8K], ys: &[BlockQ8K])
         }
         hsum_float_8(acc)
     }
+}
+
+/// Negates the bytes of `q8` whose bit is set in `signs`, bit `j` of byte `l` for value `8 * l + j`.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn apply_signs_32(q8: __m256i, signs: u32) -> __m256i {
+    let byte_of_lane = _mm256_set_epi64x(
+        0x0303030303030303,
+        0x0202020202020202,
+        0x0101010101010101,
+        0,
+    );
+    let bit_of_byte = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+    let bits = _mm256_and_si256(
+        _mm256_shuffle_epi8(_mm256_set1_epi32(signs as i32), byte_of_lane),
+        bit_of_byte,
+    );
+    let negate = _mm256_cmpeq_epi8(bits, bit_of_byte);
+    _mm256_sub_epi8(_mm256_xor_si256(negate, q8), negate)
+}
+
+/// The 32 IQ4_NL values of 16 packed bytes: low nibbles first, then high nibbles.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn iq4_values_32(qs: *const u8) -> __m256i {
+    let table = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let m4 = _mm_set1_epi8(0xF);
+    let bits = _mm_loadu_si128(qs as *const __m128i);
+    let lo = _mm_shuffle_epi8(table, _mm_and_si128(bits, m4));
+    let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(bits, 4), m4));
+    mm256_set_m128i(hi, lo)
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn vec_dot_iq3xxs_q8k(n: usize, xs: &[BlockIQ3xxs], ys: &[BlockQ8K]) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot_iq3xxs_q8k: {n} is not divisible by {QK_K}"
+    );
+    let mut acc = _mm256_setzero_ps();
+    for (x, y) in xs.iter().zip(ys.iter()) {
+        let (qs, scales_and_signs) = x.qs.split_at(QK_K / 4);
+        let mut sumi = _mm256_setzero_si256();
+        for ib in 0..QK_K / 32 {
+            let aux = LittleEndian::read_u32(&scales_and_signs[4 * ib..]);
+            let q = &qs[8 * ib..8 * ib + 8];
+            let g = |k: usize| IQ3XXS_GRID[q[k] as usize] as i32;
+            let grid = _mm256_set_epi32(g(7), g(6), g(5), g(4), g(3), g(2), g(1), g(0));
+            let signs = (0..4).fold(0u32, |acc, l| {
+                acc | (KSIGNS_IQ2XS[(aux >> (7 * l)) as usize & 127] as u32) << (8 * l)
+            });
+            let q8 = _mm256_loadu_si256(y.qs.as_ptr().add(32 * ib) as *const __m256i);
+            let dot = _mm256_maddubs_epi16(grid, apply_signs_32(q8, signs));
+            let ls = _mm256_set1_epi16((2 * (aux >> 28) + 1) as i16);
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(dot, ls));
+        }
+        let d = _mm256_set1_ps(0.25 * x.d.to_f32() * y.d);
+        acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi), acc);
+    }
+    hsum_float_8(acc)
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn vec_dot_iq3s_q8k(n: usize, xs: &[BlockIQ3s], ys: &[BlockQ8K]) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot_iq3s_q8k: {n} is not divisible by {QK_K}"
+    );
+    let mut acc = _mm256_setzero_ps();
+    for (x, y) in xs.iter().zip(ys.iter()) {
+        let mut sumi = _mm256_setzero_si256();
+        for ib in 0..QK_K / 32 {
+            let qh = x.qh[ib] as usize;
+            let q = &x.qs[8 * ib..8 * ib + 8];
+            // Value pair k takes its 9th index bit from bit k of qh.
+            let g = |k: usize| IQ3S_GRID[q[k] as usize | ((qh << (8 - k)) & 256)] as i32;
+            let grid = _mm256_set_epi32(g(7), g(6), g(5), g(4), g(3), g(2), g(1), g(0));
+            let signs = LittleEndian::read_u32(&x.signs[4 * ib..]);
+            let q8 = _mm256_loadu_si256(y.qs.as_ptr().add(32 * ib) as *const __m256i);
+            let dot = _mm256_maddubs_epi16(grid, apply_signs_32(q8, signs));
+            let s = (x.scales[ib / 2] >> (4 * (ib % 2))) & 0xf;
+            let ls = _mm256_set1_epi16(1 + 2 * s as i16);
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(dot, ls));
+        }
+        let d = _mm256_set1_ps(x.d.to_f32() * y.d);
+        acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi), acc);
+    }
+    hsum_float_8(acc)
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn vec_dot_iq4nl_q8_0(n: usize, xs: &[BlockIQ4nl], ys: &[BlockQ8_0]) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK8_0),
+        "vec_dot_iq4nl_q8_0: {n} is not divisible by {QK8_0}"
+    );
+    let mut acc = _mm256_setzero_ps();
+    for (x, y) in xs.iter().zip(ys.iter()) {
+        let w = iq4_values_32(x.qs.as_ptr());
+        let q8 = _mm256_loadu_si256(y.qs.as_ptr() as *const __m256i);
+        let d = _mm256_set1_ps(x.d.to_f32() * y.d.to_f32());
+        acc = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(w, q8), acc);
+    }
+    hsum_float_8(acc)
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn vec_dot_iq4xs_q8k(n: usize, xs: &[BlockIQ4xs], ys: &[BlockQ8K]) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot_iq4xs_q8k: {n} is not divisible by {QK_K}"
+    );
+    let mut acc = _mm256_setzero_ps();
+    for (x, y) in xs.iter().zip(ys.iter()) {
+        let mut sumi = _mm256_setzero_si256();
+        for ib in 0..QK_K / 32 {
+            let w = iq4_values_32(x.qs.as_ptr().add(16 * ib));
+            let q8 = _mm256_loadu_si256(y.qs.as_ptr().add(32 * ib) as *const __m256i);
+            let dot = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(q8, w));
+            let ls = ((x.scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf) as i16
+                | (((x.scales_h >> (2 * ib)) & 3) as i16) << 4;
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(dot, _mm256_set1_epi16(ls - 32)));
+        }
+        let d = _mm256_set1_ps(x.d.to_f32() * y.d);
+        acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi), acc);
+    }
+    hsum_float_8(acc)
 }

@@ -155,6 +155,10 @@ impl QStorage {
                 GgmlDType::Q6K => cuda::load_quantized(d, as_t_slice::<BlockQ6K>(data)),
                 GgmlDType::Q8K => cuda::load_quantized(d, as_t_slice::<BlockQ8K>(data)),
                 GgmlDType::BF16 => cuda::load_quantized(d, as_t_slice::<bf16>(data)),
+                GgmlDType::IQ3XXS => cuda::load_quantized(d, as_t_slice::<BlockIQ3xxs>(data)),
+                GgmlDType::IQ3S => cuda::load_quantized(d, as_t_slice::<BlockIQ3s>(data)),
+                GgmlDType::IQ4NL => cuda::load_quantized(d, as_t_slice::<BlockIQ4nl>(data)),
+                GgmlDType::IQ4XS => cuda::load_quantized(d, as_t_slice::<BlockIQ4xs>(data)),
                 dtype => {
                     crate::bail!("{dtype:?} has no GPU kernels: dequantize or repack it first")
                 }
@@ -176,6 +180,10 @@ impl QStorage {
                 GgmlDType::Q6K => hip::load_quantized(d, as_t_slice::<BlockQ6K>(data)),
                 GgmlDType::Q8K => hip::load_quantized(d, as_t_slice::<BlockQ8K>(data)),
                 GgmlDType::BF16 => hip::load_quantized(d, as_t_slice::<bf16>(data)),
+                GgmlDType::IQ3XXS => hip::load_quantized(d, as_t_slice::<BlockIQ3xxs>(data)),
+                GgmlDType::IQ3S => hip::load_quantized(d, as_t_slice::<BlockIQ3s>(data)),
+                GgmlDType::IQ4NL => hip::load_quantized(d, as_t_slice::<BlockIQ4nl>(data)),
+                GgmlDType::IQ4XS => hip::load_quantized(d, as_t_slice::<BlockIQ4xs>(data)),
                 dtype => {
                     crate::bail!("{dtype:?} has no GPU kernels: dequantize or repack it first")
                 }
@@ -229,6 +237,12 @@ impl QStorage {
                 GgmlDType::Q6K => cuda::load_quantized_managed(d, as_t_slice::<BlockQ6K>(data)),
                 GgmlDType::Q8K => cuda::load_quantized_managed(d, as_t_slice::<BlockQ8K>(data)),
                 GgmlDType::BF16 => cuda::load_quantized_managed(d, as_t_slice::<bf16>(data)),
+                GgmlDType::IQ3XXS => {
+                    cuda::load_quantized_managed(d, as_t_slice::<BlockIQ3xxs>(data))
+                }
+                GgmlDType::IQ3S => cuda::load_quantized_managed(d, as_t_slice::<BlockIQ3s>(data)),
+                GgmlDType::IQ4NL => cuda::load_quantized_managed(d, as_t_slice::<BlockIQ4nl>(data)),
+                GgmlDType::IQ4XS => cuda::load_quantized_managed(d, as_t_slice::<BlockIQ4xs>(data)),
                 dtype => {
                     crate::bail!("{dtype:?} has no GPU kernels: dequantize or repack it first")
                 }
@@ -250,6 +264,12 @@ impl QStorage {
                 GgmlDType::Q6K => hip::load_quantized_managed(d, as_t_slice::<BlockQ6K>(data)),
                 GgmlDType::Q8K => hip::load_quantized_managed(d, as_t_slice::<BlockQ8K>(data)),
                 GgmlDType::BF16 => hip::load_quantized_managed(d, as_t_slice::<bf16>(data)),
+                GgmlDType::IQ3XXS => {
+                    hip::load_quantized_managed(d, as_t_slice::<BlockIQ3xxs>(data))
+                }
+                GgmlDType::IQ3S => hip::load_quantized_managed(d, as_t_slice::<BlockIQ3s>(data)),
+                GgmlDType::IQ4NL => hip::load_quantized_managed(d, as_t_slice::<BlockIQ4nl>(data)),
+                GgmlDType::IQ4XS => hip::load_quantized_managed(d, as_t_slice::<BlockIQ4xs>(data)),
                 dtype => {
                     crate::bail!("{dtype:?} has no GPU kernels: dequantize or repack it first")
                 }
@@ -721,9 +741,23 @@ impl GgmlDType {
 }
 
 // A version of GgmlType without `vec_dot` so that it can be dyn boxed.
+/// Rows of an indexed (MoE) gemv over stacked `[n_experts, n_out, k]` weights: pair `p` (token
+/// `p / topk`) multiplies expert `ids[p]` by its token's row of `lhs`, or by row `p` when
+/// `row_per_pair`.
+pub struct IndexedRows<'a> {
+    pub n_out: usize,
+    pub k: usize,
+    pub lhs: &'a [f32],
+    pub row_per_pair: bool,
+    pub ids: &'a [u32],
+    pub topk: usize,
+}
+
 pub trait QuantizedType: Send + Sync {
     fn dtype(&self) -> GgmlDType;
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()>;
+    /// `dst[p * n_out..][..n_out]` for every pair of `rows`, through the type's `vec_dot`.
+    fn indexed_gemv(&self, rows: &IndexedRows<'_>, dst: &mut [f32]) -> Result<()>;
     fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()>;
     fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage>;
     fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
@@ -740,6 +774,9 @@ pub trait QuantizedType: Send + Sync {
 impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()> {
         k_quants::matmul(mkn, lhs, self.as_slice(), dst)
+    }
+    fn indexed_gemv(&self, rows: &IndexedRows<'_>, dst: &mut [f32]) -> Result<()> {
+        k_quants::indexed_gemv(rows, self.as_slice(), dst)
     }
     fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()> {
         k_quants::matmul_f16(mkn, lhs, self.as_slice(), dst)
@@ -1485,7 +1522,7 @@ impl QTensor {
         unsafe {
             dst.set_len(batch * topk * n_out)
         };
-        let ok = repack::try_indexed_gemv(
+        let packed = repack::try_indexed_gemv(
             storage.as_ref(),
             &self.repacked_qs,
             n_experts,
@@ -1497,10 +1534,19 @@ impl QTensor {
             topk,
             &mut dst,
         )?;
-        drop(guard);
-        if !ok {
-            return Ok(None);
+        // Types without packed kernels (the i-quants among them) still dot only the routed rows.
+        if !packed {
+            let rows = IndexedRows {
+                n_out,
+                k,
+                lhs,
+                row_per_pair: x_t != 1,
+                ids: &ids_v,
+                topk,
+            };
+            storage.indexed_gemv(&rows, &mut dst)?;
         }
+        drop(guard);
         let out = Tensor::from_vec(dst, (batch, topk, n_out), &crate::Device::Cpu)?;
         if x.dtype() == crate::DType::BF16 {
             Ok(Some(out.to_dtype(crate::DType::BF16)?))

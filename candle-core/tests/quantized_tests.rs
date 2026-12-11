@@ -1187,6 +1187,7 @@ fn ggml_reference_matmul_error(dtype: GgmlDType) -> Result<f32> {
 
         // Not from the ggml repo.
         GgmlDType::Q8K => 0.00065,
+        dtype => candle_core::bail!("no ggml reference matmul error for {dtype:?}"),
     };
     Ok(err)
 }

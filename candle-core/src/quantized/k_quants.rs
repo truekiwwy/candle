@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use super::repack::BlockQ4Kx8;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-fn has_avx2_fma() -> bool {
+pub(crate) fn has_avx2_fma() -> bool {
     let features = crate::cpu::features::get();
     features.avx2 && features.fma
 }
@@ -2399,6 +2399,51 @@ impl GgmlType for BlockQ8K {
 }
 
 // https://github.com/ggml-org/llama.cpp/blob/aa3ee0eb0b80efca126cedf9bcb4fb5864b46ce3/ggml/src/ggml-cpu/ggml-cpu.c#L1205
+/// Rows of output computed by one rayon task of `indexed_gemv`.
+const INDEXED_GEMV_TASK_ROWS: usize = 64;
+
+/// The indexed gemv of `rows` over the stacked experts `rhs`, each activation row quantized once.
+pub(crate) fn indexed_gemv<T: GgmlType>(
+    rows: &super::IndexedRows<'_>,
+    rhs: &[T],
+    dst: &mut [f32],
+) -> Result<()> {
+    let &super::IndexedRows {
+        n_out,
+        k,
+        lhs,
+        row_per_pair,
+        ids,
+        topk,
+    } = rows;
+    if !k.is_multiple_of(T::BLCK_SIZE) || T::BLCK_SIZE != T::VecDotType::BLCK_SIZE {
+        crate::bail!("indexed gemv: k {k} does not fit {:?} blocks", T::DTYPE)
+    }
+    let kb = k / T::BLCK_SIZE;
+    if dst.len() != ids.len() * n_out
+        || rhs.len() < ids.iter().map(|&e| e as usize + 1).max().unwrap_or(0) * n_out * kb
+    {
+        crate::bail!("indexed gemv: output or expert stack has the wrong size")
+    }
+    let mut lhs_q = vec![T::VecDotType::zeros(); lhs.len() / k * kb];
+    lhs_q
+        .par_chunks_mut(kb)
+        .zip(lhs.par_chunks(k))
+        .for_each(|(q, x)| T::VecDotType::from_float(x, q));
+    dst.par_chunks_mut(INDEXED_GEMV_TASK_ROWS)
+        .enumerate()
+        .for_each(|(task, out)| {
+            for (i, o) in out.iter_mut().enumerate() {
+                let flat = task * INDEXED_GEMV_TASK_ROWS + i;
+                let (pair, row) = (flat / n_out, flat % n_out);
+                let x_row = if row_per_pair { pair } else { pair / topk };
+                let w = (ids[pair] as usize * n_out + row) * kb;
+                *o = T::vec_dot(k, &rhs[w..w + kb], &lhs_q[x_row * kb..(x_row + 1) * kb]);
+            }
+        });
+    Ok(())
+}
+
 pub fn matmul<T: GgmlType>(
     (m, k, n): (usize, usize, usize),
     lhs: &[f32],
