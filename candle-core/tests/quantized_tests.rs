@@ -1820,11 +1820,14 @@ fn run_indexed_gemv_case(
 
 #[test]
 fn indexed_gemv_matches_dequant_reference() -> Result<()> {
+    // Q2K and Q3K have no packed kernel: they take the vec_dot path the i-quants take.
     for dtype in [
         GgmlDType::Q4K,
         GgmlDType::Q5K,
         GgmlDType::Q6K,
         GgmlDType::Q8_0,
+        GgmlDType::Q2K,
+        GgmlDType::Q3K,
     ] {
         // q8_0 stays lenient: select() excludes it on avx2-only hosts
         let strict = cfg!(target_arch = "x86_64") && dtype != GgmlDType::Q8_0;
@@ -1859,6 +1862,8 @@ fn indexed_gemv_fused_gate_up_matches_separate() -> Result<()> {
         GgmlDType::Q5K,
         GgmlDType::Q6K,
         GgmlDType::Q8_0,
+        GgmlDType::Q2K,
+        GgmlDType::Q3K,
     ] {
         let w_gate = Tensor::rand(-1f32, 1f32, (n_experts, n_out, k), &dev)?;
         let w_up = Tensor::rand(-1f32, 1f32, (n_experts, n_out, k), &dev)?;
@@ -1876,6 +1881,12 @@ fn indexed_gemv_fused_gate_up_matches_separate() -> Result<()> {
         let sep_u = qt_up.indexed_gemv(&x, &ids_t)?;
         // Fused
         let fused = quantized::QTensor::indexed_gemv_fused_gate_up(&qt_gate, &qt_up, &x, &ids_t)?;
+        if cfg!(target_arch = "x86_64") && matches!(dtype, GgmlDType::Q2K | GgmlDType::Q3K) {
+            assert!(
+                fused.is_some(),
+                "{dtype:?}: the vec_dot gate/up path did not serve"
+            );
+        }
         if let (Some(sg), Some(su), Some((fg, fu))) = (sep_g, sep_u, fused) {
             let sg = sg.to_dtype(DType::F32)?;
             let su = su.to_dtype(DType::F32)?;

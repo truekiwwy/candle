@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::ops::RangeBounds;
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------
 // Marker traits (mirroring cudarc::driver)
@@ -110,6 +110,12 @@ pub struct CudaContext {
 unsafe impl Send for CudaContext {}
 unsafe impl Sync for CudaContext {}
 
+/// `MRS_POISON_ALLOC=1`, read once: `alloc` runs per tensor op.
+fn poison_alloc() -> bool {
+    static POISON: OnceLock<bool> = OnceLock::new();
+    *POISON.get_or_init(|| std::env::var("MRS_POISON_ALLOC").as_deref() == Ok("1"))
+}
+
 const TRACKING_OFF: u8 = 0;
 const TRACKING_ON: u8 = 1;
 
@@ -126,6 +132,24 @@ impl CudaContext {
         }
         let err = unsafe { sys::hipSetDevice(ordinal as i32) };
         result::check(err)?;
+        // WDDM (WSL2): a pool trimmed at every sync hands its VRAM back to the OS and the next
+        // hipMallocAsync waits to get it again. Trims stay explicit (hipMemPoolTrimTo).
+        unsafe {
+            let mut pool = std::ptr::null_mut();
+            let rc = sys::cuDeviceGetMemPool(&mut pool, ordinal as c_int);
+            if rc != sys::CUresult::CUDA_SUCCESS {
+                return Err(DriverError(rc));
+            }
+            let mut keep = u64::MAX;
+            let rc = sys::cuMemPoolSetAttribute(
+                pool,
+                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                (&mut keep as *mut u64).cast(),
+            );
+            if rc != sys::CUresult::CUDA_SUCCESS {
+                return Err(DriverError(rc));
+            }
+        }
         Ok(Arc::new(Self {
             ordinal,
             event_tracking: AtomicU8::new(TRACKING_ON),
@@ -411,11 +435,28 @@ impl CudaContext {
         self: &Arc<Self>,
         len: usize,
     ) -> Result<PinnedHostSlice<T>, DriverError> {
+        self.alloc_pinned_with_flags(len, sys::CU_MEMHOSTALLOC_WRITECOMBINED)
+    }
+
+    /// Allocates cached page-locked host memory: the host reads it at full speed, unlike the
+    /// write-combined memory of [Self::alloc_pinned], so device-to-host copies land here.
+    ///
+    /// # Safety
+    /// The returned memory is uninitialized.
+    pub unsafe fn alloc_pinned_cached<T: DeviceRepr>(
+        self: &Arc<Self>,
+        len: usize,
+    ) -> Result<PinnedHostSlice<T>, DriverError> {
+        self.alloc_pinned_with_flags(len, sys::CU_MEMHOSTALLOC_DEFAULT)
+    }
+
+    unsafe fn alloc_pinned_with_flags<T: DeviceRepr>(
+        self: &Arc<Self>,
+        len: usize,
+        flags: std::os::raw::c_uint,
+    ) -> Result<PinnedHostSlice<T>, DriverError> {
         self.bind_to_thread()?;
-        let ptr = result::malloc_host(
-            len * std::mem::size_of::<T>(),
-            sys::CU_MEMHOSTALLOC_WRITECOMBINED,
-        )?;
+        let ptr = result::malloc_host(len * std::mem::size_of::<T>(), flags)?;
         let ptr = ptr as *mut T;
         assert!(!ptr.is_null());
         assert!(len * std::mem::size_of::<T>() < isize::MAX as usize);
@@ -962,7 +1003,7 @@ impl CudaStream {
         };
         // MRS_POISON_ALLOC=1: fill fresh allocations with 0xFF (NaN in f16/bf16/f32)
         // so any read-before-write fails deterministically instead of intermittently.
-        if std::env::var("MRS_POISON_ALLOC").as_deref() == Ok("1") {
+        if poison_alloc() {
             unsafe {
                 self.inner.ctx.bind_to_thread()?;
                 result::check(sys::hipMemsetAsync(

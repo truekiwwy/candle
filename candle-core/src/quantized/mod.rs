@@ -758,6 +758,15 @@ pub trait QuantizedType: Send + Sync {
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()>;
     /// `dst[p * n_out..][..n_out]` for every pair of `rows`, through the type's `vec_dot`.
     fn indexed_gemv(&self, rows: &IndexedRows<'_>, dst: &mut [f32]) -> Result<()>;
+    /// [Self::indexed_gemv] of `self` (the gate) and `up`, a stack of the same type, sharing the
+    /// quantized activations.
+    fn indexed_gemv_gate_up(
+        &self,
+        up: &dyn QuantizedType,
+        rows: &IndexedRows<'_>,
+        dst_gate: &mut [f32],
+        dst_up: &mut [f32],
+    ) -> Result<()>;
     fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()>;
     fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage>;
     fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
@@ -777,6 +786,25 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
     }
     fn indexed_gemv(&self, rows: &IndexedRows<'_>, dst: &mut [f32]) -> Result<()> {
         k_quants::indexed_gemv(rows, self.as_slice(), dst)
+    }
+    fn indexed_gemv_gate_up(
+        &self,
+        up: &dyn QuantizedType,
+        rows: &IndexedRows<'_>,
+        dst_gate: &mut [f32],
+        dst_up: &mut [f32],
+    ) -> Result<()> {
+        if up.dtype() != T::DTYPE {
+            crate::bail!("fused gate/up stacks differ in type")
+        }
+        // SAFETY: `up` stores T blocks (same dtype) at `as_ptr`.
+        let up = unsafe {
+            std::slice::from_raw_parts(
+                up.as_ptr() as *const T,
+                up.storage_size_in_bytes() / std::mem::size_of::<T>(),
+            )
+        };
+        k_quants::indexed_gemv_gate_up(rows, self.as_slice(), up, dst_gate, dst_up)
     }
     fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()> {
         k_quants::matmul_f16(mkn, lhs, self.as_slice(), dst)
@@ -1592,9 +1620,10 @@ impl QTensor {
         else {
             return Ok(None);
         };
-        if !repack_x86::indexed_supported(g_storage.dtype(), n_experts, n_out_g, k)
-            || !repack_x86::indexed_supported(u_storage.dtype(), n_experts, n_out_u, k)
-        {
+        let packed = repack_x86::indexed_supported(g_storage.dtype(), n_experts, n_out_g, k)
+            && repack_x86::indexed_supported(u_storage.dtype(), n_experts, n_out_u, k);
+        // Without packed kernels (the i-quants among them), the vec_dot path takes one type.
+        if !packed && g_storage.dtype() != u_storage.dtype() {
             return Ok(None);
         }
         // Skip the dtype conversion when ids is already U32 (common path).
@@ -1623,42 +1652,42 @@ impl QTensor {
             let slice = cpu.as_slice::<f32>()?;
             &slice[offset..offset + n_rows * k]
         };
-        let lhs_q = repack_x86::quantize_lhs(lhs, n_rows, k);
-        // Gate
         let mut dst_g: Vec<f32> = Vec::with_capacity(batch * topk * n_out_g);
         unsafe { dst_g.set_len(batch * topk * n_out_g) };
-        let ok_g = repack_x86::try_indexed_gemv_q(
-            g_storage.as_ref(),
-            &gate.repacked_qs,
-            n_experts,
-            n_out_g,
-            k,
-            &lhs_q,
-            n_rows,
-            &ids_v,
-            topk,
-            &mut dst_g,
-        )?;
-        if !ok_g {
-            return Ok(None);
-        }
-        // Up
         let mut dst_u: Vec<f32> = Vec::with_capacity(batch * topk * n_out_u);
         unsafe { dst_u.set_len(batch * topk * n_out_u) };
-        let ok_u = repack_x86::try_indexed_gemv_q(
-            u_storage.as_ref(),
-            &up.repacked_qs,
-            n_experts,
-            n_out_u,
-            k,
-            &lhs_q,
-            n_rows,
-            &ids_v,
-            topk,
-            &mut dst_u,
-        )?;
-        if !ok_u {
-            return Ok(None);
+        if packed {
+            let lhs_q = repack_x86::quantize_lhs(lhs, n_rows, k);
+            for (storage, repacked, dst) in [
+                (g_storage, &gate.repacked_qs, &mut dst_g),
+                (u_storage, &up.repacked_qs, &mut dst_u),
+            ] {
+                let ok = repack_x86::try_indexed_gemv_q(
+                    storage.as_ref(),
+                    repacked,
+                    n_experts,
+                    n_out_g,
+                    k,
+                    &lhs_q,
+                    n_rows,
+                    &ids_v,
+                    topk,
+                    dst,
+                )?;
+                if !ok {
+                    return Ok(None);
+                }
+            }
+        } else {
+            let rows = IndexedRows {
+                n_out: n_out_g,
+                k,
+                lhs,
+                row_per_pair: x_t != 1,
+                ids: &ids_v,
+                topk,
+            };
+            g_storage.indexed_gemv_gate_up(u_storage.as_ref(), &rows, &mut dst_g, &mut dst_u)?;
         }
         drop(guard);
         let gate_out = Tensor::from_vec(dst_g, (batch, topk, n_out_g), &crate::Device::Cpu)?;

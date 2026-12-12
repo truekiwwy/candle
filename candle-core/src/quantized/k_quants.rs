@@ -2398,49 +2398,140 @@ impl GgmlType for BlockQ8K {
     }
 }
 
-// https://github.com/ggml-org/llama.cpp/blob/aa3ee0eb0b80efca126cedf9bcb4fb5864b46ce3/ggml/src/ggml-cpu/ggml-cpu.c#L1205
-/// Rows of output computed by one rayon task of `indexed_gemv`.
-const INDEXED_GEMV_TASK_ROWS: usize = 64;
-
-/// The indexed gemv of `rows` over the stacked experts `rhs`, each activation row quantized once.
-pub(crate) fn indexed_gemv<T: GgmlType>(
+/// Checks `rows` against the expert stack `rhs` and `dst_len`, and quantizes every activation
+/// row once.
+fn indexed_lhs<T: GgmlType>(
     rows: &super::IndexedRows<'_>,
     rhs: &[T],
-    dst: &mut [f32],
-) -> Result<()> {
+    dst_len: usize,
+) -> Result<Vec<T::VecDotType>> {
     let &super::IndexedRows {
-        n_out,
-        k,
-        lhs,
-        row_per_pair,
-        ids,
-        topk,
+        n_out, k, lhs, ids, ..
     } = rows;
     if !k.is_multiple_of(T::BLCK_SIZE) || T::BLCK_SIZE != T::VecDotType::BLCK_SIZE {
         crate::bail!("indexed gemv: k {k} does not fit {:?} blocks", T::DTYPE)
     }
     let kb = k / T::BLCK_SIZE;
-    if dst.len() != ids.len() * n_out
+    if dst_len != ids.len() * n_out
         || rhs.len() < ids.iter().map(|&e| e as usize + 1).max().unwrap_or(0) * n_out * kb
     {
         crate::bail!("indexed gemv: output or expert stack has the wrong size")
     }
-    let mut lhs_q = vec![T::VecDotType::zeros(); lhs.len() / k * kb];
-    lhs_q
-        .par_chunks_mut(kb)
-        .zip(lhs.par_chunks(k))
-        .for_each(|(q, x)| T::VecDotType::from_float(x, q));
-    dst.par_chunks_mut(INDEXED_GEMV_TASK_ROWS)
-        .enumerate()
-        .for_each(|(task, out)| {
-            for (i, o) in out.iter_mut().enumerate() {
-                let flat = task * INDEXED_GEMV_TASK_ROWS + i;
-                let (pair, row) = (flat / n_out, flat % n_out);
-                let x_row = if row_per_pair { pair } else { pair / topk };
-                let w = (ids[pair] as usize * n_out + row) * kb;
-                *o = T::vec_dot(k, &rhs[w..w + kb], &lhs_q[x_row * kb..(x_row + 1) * kb]);
+    let n_rows = lhs.len() / k;
+    let mut lhs_q = vec![T::VecDotType::zeros(); n_rows * kb];
+    let lhs_q_ptr = lhs_q.as_mut_ptr() as usize;
+    crate::utils::barrier_pool().execute_chunked(n_rows, |range| {
+        for r in range {
+            // SAFETY: row r owns blocks r * kb..(r + 1) * kb of lhs_q, written by this unit only.
+            let q = unsafe {
+                std::slice::from_raw_parts_mut((lhs_q_ptr as *mut T::VecDotType).add(r * kb), kb)
+            };
+            T::VecDotType::from_float(&lhs[r * k..(r + 1) * k], q);
+        }
+    });
+    Ok(lhs_q)
+}
+
+/// The routed pairs grouped by expert: `groups[g]` holds an expert and the range of `order`
+/// listing its pairs.
+struct ExpertGroups {
+    order: Vec<usize>,
+    groups: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+impl ExpertGroups {
+    fn new(ids: &[u32]) -> Self {
+        let mut order: Vec<usize> = (0..ids.len()).collect();
+        order.sort_by_key(|&pair| ids[pair]);
+        let mut groups: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        for (i, &pair) in order.iter().enumerate() {
+            let expert = ids[pair] as usize;
+            match groups.last_mut() {
+                Some((e, range)) if *e == expert => range.end = i + 1,
+                _ => groups.push((expert, i..i + 1)),
             }
-        });
+        }
+        Self { order, groups }
+    }
+
+    /// Work items: `n_out` output rows per expert.
+    fn items(&self, n_out: usize) -> usize {
+        self.groups.len() * n_out
+    }
+
+    /// Item `item`: one weight row of an expert dotted with every activation row routed to it
+    /// while the row is hot in L1, so a prefill streams each expert once instead of once per pair.
+    fn dot_row<T: GgmlType>(
+        &self,
+        item: usize,
+        rows: &super::IndexedRows<'_>,
+        rhs: &[T],
+        lhs_q: &[T::VecDotType],
+        dst: usize,
+    ) {
+        let (n_out, k) = (rows.n_out, rows.k);
+        let kb = k / T::BLCK_SIZE;
+        let (expert, pairs) = &self.groups[item / n_out];
+        let row = item % n_out;
+        let w = &rhs[(expert * n_out + row) * kb..][..kb];
+        for &pair in &self.order[pairs.clone()] {
+            let x = if rows.row_per_pair {
+                pair
+            } else {
+                pair / rows.topk
+            };
+            let dot = T::vec_dot(k, w, &lhs_q[x * kb..(x + 1) * kb]);
+            // SAFETY: (pair, row) belongs to this item only, and dst holds n_out rows per pair.
+            unsafe { *(dst as *mut f32).add(pair * n_out + row) = dot };
+        }
+    }
+}
+
+// https://github.com/ggml-org/llama.cpp/blob/aa3ee0eb0b80efca126cedf9bcb4fb5864b46ce3/ggml/src/ggml-cpu/ggml-cpu.c#L1205
+/// The indexed gemv of `rows` over the stacked experts `rhs`, each activation row quantized once.
+/// It runs on the barrier pool as the other CPU quantized kernels: a rayon region here ran beside
+/// the pool's spinning workers and oversubscribed the cores.
+pub(crate) fn indexed_gemv<T: GgmlType>(
+    rows: &super::IndexedRows<'_>,
+    rhs: &[T],
+    dst: &mut [f32],
+) -> Result<()> {
+    let lhs_q = indexed_lhs(rows, rhs, dst.len())?;
+    let groups = ExpertGroups::new(rows.ids);
+    let dst = dst.as_mut_ptr() as usize;
+    crate::utils::barrier_pool().execute_chunked(groups.items(rows.n_out), |range| {
+        for item in range {
+            groups.dot_row(item, rows, rhs, &lhs_q, dst);
+        }
+    });
+    Ok(())
+}
+
+/// The gate and up projections of the same `rows`: one quantized lhs and one pool region.
+pub(crate) fn indexed_gemv_gate_up<T: GgmlType>(
+    rows: &super::IndexedRows<'_>,
+    gate: &[T],
+    up: &[T],
+    dst_gate: &mut [f32],
+    dst_up: &mut [f32],
+) -> Result<()> {
+    let lhs_q = indexed_lhs(rows, gate, dst_gate.len())?;
+    let max_id = rows.ids.iter().map(|&e| e as usize + 1).max().unwrap_or(0);
+    if dst_up.len() != dst_gate.len() || up.len() < max_id * rows.n_out * (rows.k / T::BLCK_SIZE) {
+        crate::bail!("indexed gemv: the up stack does not match the gate stack")
+    }
+    let groups = ExpertGroups::new(rows.ids);
+    let items = groups.items(rows.n_out);
+    let (dst_gate, dst_up) = (dst_gate.as_mut_ptr() as usize, dst_up.as_mut_ptr() as usize);
+    crate::utils::barrier_pool().execute_chunked(2 * items, |range| {
+        for item in range {
+            if item < items {
+                groups.dot_row(item, rows, gate, &lhs_q, dst_gate);
+            } else {
+                groups.dot_row(item - items, rows, up, &lhs_q, dst_up);
+            }
+        }
+    });
     Ok(())
 }
 
