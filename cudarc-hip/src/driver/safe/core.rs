@@ -320,6 +320,22 @@ impl CudaContext {
         Ok((free, total))
     }
 
+    /// Hands the device pool's unused blocks back to the OS, keeping `min_bytes_to_keep` reserved.
+    /// `new` sets an infinite release threshold, so the pool never shrinks without this. Frees
+    /// still queued on a stream are not unused yet: synchronize the stream first.
+    pub fn trim_mem_pool(&self, min_bytes_to_keep: usize) -> Result<(), DriverError> {
+        let mut pool = std::ptr::null_mut();
+        let rc = unsafe { sys::cuDeviceGetMemPool(&mut pool, self.cu_device()) };
+        if rc != sys::CUresult::CUDA_SUCCESS {
+            return Err(DriverError(rc));
+        }
+        let rc = unsafe { sys::cuMemPoolTrimTo(pool, min_bytes_to_keep) };
+        if rc != sys::CUresult::CUDA_SUCCESS {
+            return Err(DriverError(rc));
+        }
+        Ok(())
+    }
+
     pub fn cu_device(&self) -> sys::CUdevice {
         self.ordinal as i32
     }
@@ -2268,5 +2284,30 @@ impl Drop for CudaGraphExec {
         unsafe {
             let _ = result::graph_exec_destroy(self.exec);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRIM_TEST_BYTES: usize = 256 << 20;
+
+    #[test]
+    #[ignore = "needs a HIP device"]
+    fn trim_mem_pool_returns_freed_blocks_to_the_os() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.default_stream();
+        let slice = stream.alloc_zeros::<u8>(TRIM_TEST_BYTES).unwrap();
+        stream.synchronize().unwrap();
+        let (allocated, _) = ctx.mem_get_info().unwrap();
+        drop(slice);
+        stream.synchronize().unwrap();
+        ctx.trim_mem_pool(0).unwrap();
+        let (trimmed, _) = ctx.mem_get_info().unwrap();
+        assert!(
+            trimmed >= allocated + TRIM_TEST_BYTES,
+            "{allocated} -> {trimmed}"
+        );
     }
 }

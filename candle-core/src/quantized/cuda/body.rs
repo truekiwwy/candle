@@ -4,8 +4,8 @@
 // types, WrapErr) and the QStorage-variant macro are owned by the
 // per-role shells.
 use super::{GgmlDType, QStorage};
-use crate::quantized::k_quants::GgmlType;
 use crate::backend::BackendDevice;
+use crate::quantized::k_quants::GgmlType;
 use crate::{builder_arg as barg, DType, Result};
 use half::{bf16, f16};
 
@@ -707,6 +707,28 @@ impl QCudaStorage {
                 inner,
                 len: size_in_bytes,
             },
+            device: device.clone(),
+            dtype,
+        })
+    }
+
+    /// Storage over the first `len` bytes of `inner`, which must also hold the row padding that
+    /// kernels may read past them.
+    pub fn from_slice(
+        device: &CudaDevice,
+        inner: CudaSlice<u8>,
+        len: usize,
+        dtype: GgmlDType,
+    ) -> Result<Self> {
+        let padded = len + MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size();
+        if inner.len() < padded {
+            crate::bail!(
+                "quantized storage of {len} bytes needs {padded} padded, got {}",
+                inner.len()
+            );
+        }
+        Ok(QCudaStorage {
+            data: PaddedCudaSlice { inner, len },
             device: device.clone(),
             dtype,
         })

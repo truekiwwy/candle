@@ -137,6 +137,39 @@ pub struct CUdeviceProp {
     pub bytes: [u8; 1472],
 }
 
+// Virtual memory management (`hipMemAddressReserve` and friends).
+pub type hipMemGenericAllocationHandle_t = *mut c_void;
+pub const HIP_MEM_ALLOCATION_TYPE_PINNED: c_int = 0x1;
+pub const HIP_MEM_LOCATION_TYPE_DEVICE: c_int = 0x1;
+pub const HIP_MEM_ACCESS_FLAGS_PROT_READ_WRITE: c_int = 0x3;
+pub const HIP_MEM_ALLOCATION_GRANULARITY_MINIMUM: c_int = 0x0;
+
+#[derive(Debug, Default, Clone, Copy)]
+#[repr(C)]
+pub struct hipMemLocation {
+    pub type_: c_int,
+    pub id: c_int,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct hipMemAllocationProp {
+    pub type_: c_int,
+    pub requestedHandleType: c_int,
+    pub location: hipMemLocation,
+    pub win32HandleMetaData: *mut c_void,
+    pub compressionType: u8,
+    pub gpuDirectRDMACapable: u8,
+    pub usage: u16,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+#[repr(C)]
+pub struct hipMemAccessDesc {
+    pub location: hipMemLocation,
+    pub flags: c_int,
+}
+
 #[cfg(feature = "dynamic-loading")]
 fn load<F: Copy>(name: &str) -> F {
     // SAFETY: loading a symbol is not itself unsafe; the `unsafe fn`
@@ -297,6 +330,41 @@ extern "C" {
         stream: CUstream,
         kernelParams: *mut *mut c_void,
         extra: *mut *mut c_void,
+    ) -> c_int;
+
+    pub fn hipMemAddressReserve(
+        ptr: *mut CUdeviceptr,
+        size: usize,
+        alignment: usize,
+        addr: CUdeviceptr,
+        flags: u64,
+    ) -> c_int;
+    pub fn hipMemAddressFree(ptr: CUdeviceptr, size: usize) -> c_int;
+    pub fn hipMemCreate(
+        handle: *mut hipMemGenericAllocationHandle_t,
+        size: usize,
+        prop: *const hipMemAllocationProp,
+        flags: u64,
+    ) -> c_int;
+    pub fn hipMemRelease(handle: hipMemGenericAllocationHandle_t) -> c_int;
+    pub fn hipMemMap(
+        ptr: CUdeviceptr,
+        size: usize,
+        offset: usize,
+        handle: hipMemGenericAllocationHandle_t,
+        flags: u64,
+    ) -> c_int;
+    pub fn hipMemUnmap(ptr: CUdeviceptr, size: usize) -> c_int;
+    pub fn hipMemSetAccess(
+        ptr: CUdeviceptr,
+        size: usize,
+        desc: *const hipMemAccessDesc,
+        count: usize,
+    ) -> c_int;
+    pub fn hipMemGetAllocationGranularity(
+        granularity: *mut usize,
+        prop: *const hipMemAllocationProp,
+        option: c_int,
     ) -> c_int;
 
     pub fn hipDeviceSynchronize() -> c_int;
@@ -695,6 +763,107 @@ pub unsafe fn hipModuleLaunchKernel(
         kernelParams,
         extra,
     )
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipMemAddressReserve(
+    ptr: *mut CUdeviceptr,
+    size: usize,
+    alignment: usize,
+    addr: CUdeviceptr,
+    flags: u64,
+) -> c_int {
+    let hipMemAddressReserve: extern "C" fn(
+        *mut CUdeviceptr,
+        usize,
+        usize,
+        CUdeviceptr,
+        u64,
+    ) -> c_int = load("hipMemAddressReserve");
+    hipMemAddressReserve(ptr, size, alignment, addr, flags)
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipMemAddressFree(ptr: CUdeviceptr, size: usize) -> c_int {
+    let hipMemAddressFree: extern "C" fn(CUdeviceptr, usize) -> c_int = load("hipMemAddressFree");
+    hipMemAddressFree(ptr, size)
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipMemCreate(
+    handle: *mut hipMemGenericAllocationHandle_t,
+    size: usize,
+    prop: *const hipMemAllocationProp,
+    flags: u64,
+) -> c_int {
+    let hipMemCreate: extern "C" fn(
+        *mut hipMemGenericAllocationHandle_t,
+        usize,
+        *const hipMemAllocationProp,
+        u64,
+    ) -> c_int = load("hipMemCreate");
+    hipMemCreate(handle, size, prop, flags)
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipMemRelease(handle: hipMemGenericAllocationHandle_t) -> c_int {
+    let hipMemRelease: extern "C" fn(hipMemGenericAllocationHandle_t) -> c_int =
+        load("hipMemRelease");
+    hipMemRelease(handle)
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipMemMap(
+    ptr: CUdeviceptr,
+    size: usize,
+    offset: usize,
+    handle: hipMemGenericAllocationHandle_t,
+    flags: u64,
+) -> c_int {
+    let hipMemMap: extern "C" fn(
+        CUdeviceptr,
+        usize,
+        usize,
+        hipMemGenericAllocationHandle_t,
+        u64,
+    ) -> c_int = load("hipMemMap");
+    hipMemMap(ptr, size, offset, handle, flags)
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipMemUnmap(ptr: CUdeviceptr, size: usize) -> c_int {
+    let hipMemUnmap: extern "C" fn(CUdeviceptr, usize) -> c_int = load("hipMemUnmap");
+    hipMemUnmap(ptr, size)
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipMemSetAccess(
+    ptr: CUdeviceptr,
+    size: usize,
+    desc: *const hipMemAccessDesc,
+    count: usize,
+) -> c_int {
+    let hipMemSetAccess: extern "C" fn(
+        CUdeviceptr,
+        usize,
+        *const hipMemAccessDesc,
+        usize,
+    ) -> c_int = load("hipMemSetAccess");
+    hipMemSetAccess(ptr, size, desc, count)
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipMemGetAllocationGranularity(
+    granularity: *mut usize,
+    prop: *const hipMemAllocationProp,
+    option: c_int,
+) -> c_int {
+    let hipMemGetAllocationGranularity: extern "C" fn(
+        *mut usize,
+        *const hipMemAllocationProp,
+        c_int,
+    ) -> c_int = load("hipMemGetAllocationGranularity");
+    hipMemGetAllocationGranularity(granularity, prop, option)
 }
 
 #[cfg(feature = "dynamic-loading")]
