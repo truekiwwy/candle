@@ -842,6 +842,47 @@ impl CudaStream {
         })
     }
 
+    /// Appends to the graph this stream is capturing a node that records `event`, after the
+    /// work captured so far. A plain `hipEventRecord` is not captured on HIP: replays would never
+    /// record it.
+    pub fn capture_event_record(&self, event: &CudaEvent) -> Result<(), DriverError> {
+        self.inner.ctx.bind_to_thread()?;
+        let mut status = 0i32;
+        let mut id = 0u64;
+        let mut graph = std::ptr::null_mut();
+        let mut deps: *const sys::CUgraphNode = std::ptr::null();
+        let mut n_deps = 0usize;
+        let mut node = std::ptr::null_mut();
+        // SAFETY: the out-pointers are live locals; `deps` stays valid until the next capture call
+        // on this stream, and is only read by the node creation right below.
+        unsafe {
+            result::check(sys::hipStreamGetCaptureInfo_v2(
+                self.inner.cu_stream,
+                &mut status,
+                &mut id,
+                &mut graph,
+                &mut deps,
+                &mut n_deps,
+            ))?;
+            if status != CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE as i32 {
+                return Err(DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE));
+            }
+            result::check(sys::hipGraphAddEventRecordNode(
+                &mut node,
+                graph,
+                deps,
+                n_deps,
+                event.cu_event,
+            ))?;
+            result::check(sys::hipStreamUpdateCaptureDependencies(
+                self.inner.cu_stream,
+                &mut node,
+                1,
+                sys::CU_STREAM_SET_CAPTURE_DEPENDENCIES,
+            ))
+        }
+    }
+
     pub fn launch_builder<'a>(&'a self, func: &'a CudaFunction) -> LaunchArgs<'a> {
         LaunchArgs::new(self, func)
     }

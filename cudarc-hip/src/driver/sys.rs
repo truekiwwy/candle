@@ -14,6 +14,7 @@ pub type CUfunction = *mut c_void;
 pub type CUevent = *mut c_void;
 pub type CUgraph = *mut c_void;
 pub type CUgraphExec = *mut c_void;
+pub type CUgraphNode = *mut c_void;
 pub type CUmemPool = *mut c_void;
 pub type CUstreamCaptureMode = c_uint;
 
@@ -21,6 +22,8 @@ pub type CUstreamCaptureMode = c_uint;
 pub const CU_STREAM_CAPTURE_MODE_GLOBAL: CUstreamCaptureMode = 0;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: CUstreamCaptureMode = 1;
 pub const CU_STREAM_CAPTURE_MODE_RELAXED: CUstreamCaptureMode = 2;
+// `hipStreamUpdateCaptureDependenciesFlags`: replace the capture's dependency set.
+pub const CU_STREAM_SET_CAPTURE_DEPENDENCIES: c_uint = 1;
 
 // `hipEventFlags` values (identical to CUDA's `CUevent_flags`), exposed as an enum so
 // downstream code can address them as `CUevent_flags::CU_EVENT_*` like cudarc.
@@ -294,6 +297,27 @@ extern "C" {
     pub fn hipGraphLaunch(graphExec: CUgraphExec, stream: CUstream) -> c_int;
     pub fn hipGraphExecDestroy(graphExec: CUgraphExec) -> c_int;
     pub fn hipGraphUpload(graphExec: CUgraphExec, stream: CUstream) -> c_int;
+    pub fn hipStreamGetCaptureInfo_v2(
+        stream: CUstream,
+        captureStatus_out: *mut i32,
+        id_out: *mut u64,
+        graph_out: *mut CUgraph,
+        dependencies_out: *mut *const CUgraphNode,
+        numDependencies_out: *mut usize,
+    ) -> c_int;
+    pub fn hipGraphAddEventRecordNode(
+        pGraphNode: *mut CUgraphNode,
+        graph: CUgraph,
+        pDependencies: *const CUgraphNode,
+        numDependencies: usize,
+        event: CUevent,
+    ) -> c_int;
+    pub fn hipStreamUpdateCaptureDependencies(
+        stream: CUstream,
+        dependencies: *mut CUgraphNode,
+        numDependencies: usize,
+        flags: c_uint,
+    ) -> c_int;
 
     pub fn hipDeviceGetMemPool(mem_pool: *mut CUmemPool, device: c_int) -> c_int;
     pub fn hipMemPoolSetAttribute(pool: CUmemPool, attr: c_uint, value: *mut c_void) -> c_int;
@@ -597,6 +621,58 @@ pub unsafe fn hipGraphExecDestroy(graphExec: CUgraphExec) -> c_int {
 pub unsafe fn hipGraphUpload(graphExec: CUgraphExec, stream: CUstream) -> c_int {
     let hipGraphUpload: extern "C" fn(CUgraphExec, CUstream) -> c_int = load("hipGraphUpload");
     hipGraphUpload(graphExec, stream)
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipStreamGetCaptureInfo_v2(
+    stream: CUstream,
+    captureStatus_out: *mut i32,
+    id_out: *mut u64,
+    graph_out: *mut CUgraph,
+    dependencies_out: *mut *const CUgraphNode,
+    numDependencies_out: *mut usize,
+) -> c_int {
+    let f: extern "C" fn(
+        CUstream,
+        *mut i32,
+        *mut u64,
+        *mut CUgraph,
+        *mut *const CUgraphNode,
+        *mut usize,
+    ) -> c_int = load("hipStreamGetCaptureInfo_v2");
+    f(
+        stream,
+        captureStatus_out,
+        id_out,
+        graph_out,
+        dependencies_out,
+        numDependencies_out,
+    )
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipGraphAddEventRecordNode(
+    pGraphNode: *mut CUgraphNode,
+    graph: CUgraph,
+    pDependencies: *const CUgraphNode,
+    numDependencies: usize,
+    event: CUevent,
+) -> c_int {
+    let f: extern "C" fn(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize, CUevent) -> c_int =
+        load("hipGraphAddEventRecordNode");
+    f(pGraphNode, graph, pDependencies, numDependencies, event)
+}
+
+#[cfg(feature = "dynamic-loading")]
+pub unsafe fn hipStreamUpdateCaptureDependencies(
+    stream: CUstream,
+    dependencies: *mut CUgraphNode,
+    numDependencies: usize,
+    flags: c_uint,
+) -> c_int {
+    let f: extern "C" fn(CUstream, *mut CUgraphNode, usize, c_uint) -> c_int =
+        load("hipStreamUpdateCaptureDependencies");
+    f(stream, dependencies, numDependencies, flags)
 }
 
 #[cfg(feature = "dynamic-loading")]
