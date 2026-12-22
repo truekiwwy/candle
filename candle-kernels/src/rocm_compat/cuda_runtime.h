@@ -78,11 +78,16 @@
 #endif
 
 // CUDA DP4A (byte-wise dot product with carry); not provided by HIP. Matches
-// the manual fallback used elsewhere in the kernels.
+// the manual fallback used elsewhere in the kernels. Clang does not turn that
+// fallback into v_dot4_i32_iu8 on RDNA3, hence the builtin.
 __device__ __forceinline__ int __dp4a(int a, int b, int c) {
+#if defined(__GFX11__)
+  return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#else
   const int8_t *a8 = (const int8_t *) & a;
   const int8_t *b8 = (const int8_t *) & b;
   return c + a8[0] * b8[0] + a8[1] * b8[1] + a8[2] * b8[2] + a8[3] * b8[3];
+#endif
 }
 
 // Byte-wise (4x8-bit) unsigned subtract with no cross-byte borrow, as CUDA's
