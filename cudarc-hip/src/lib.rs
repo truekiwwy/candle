@@ -16,6 +16,17 @@ pub mod nvrtc;
 /// versioned-only installs resolve too.
 #[cfg(feature = "dynamic-loading")]
 pub(crate) fn get_lib_name_candidates(lib_name: &str) -> Vec<String> {
+    // Windows: the driver installs amdhip64_7.dll, the ROCm SDK the others (its bin directory
+    // must be on the PATH).
+    if cfg!(windows) {
+        let names: &[&str] = match lib_name {
+            "amdhip64" => &["amdhip64_7.dll"],
+            "hipblaslt" => &["libhipblaslt.dll", "hipblaslt.dll"],
+            "hiprtc" => &["hiprtc0702.dll", "hiprtc.dll"],
+            other => return vec![format!("{other}.dll")],
+        };
+        return names.iter().map(|n| (*n).to_owned()).collect();
+    }
     let majors: &[&str] = match lib_name {
         "amdhip64" => &["", ".7", ".6"],
         "hipblas" => &["", ".3", ".1", ".0"],
@@ -33,6 +44,6 @@ pub(crate) fn get_lib_name_candidates(lib_name: &str) -> Vec<String> {
 #[cfg(feature = "dynamic-loading")]
 pub(crate) fn panic_no_lib_found<S: std::fmt::Debug>(lib_name: &str, choices: &[S]) -> ! {
     panic!(
-        "Unable to dynamically load the \"{lib_name}\" shared library - searched for library names: {choices:?}. Ensure LD_LIBRARY_PATH contains the ROCm lib directory."
+        "Unable to dynamically load the \"{lib_name}\" shared library - searched for library names: {choices:?}. Ensure LD_LIBRARY_PATH (PATH on Windows) contains the ROCm library directory."
     );
 }

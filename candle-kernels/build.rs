@@ -129,9 +129,11 @@ fn rocm_root() -> PathBuf {
     }
     // Fall back to locating hipcc on PATH.
     if let Ok(path) = env::var("PATH") {
-        for dir in path.split(':') {
-            let dir = PathBuf::from(dir);
-            if dir.join("hipcc").exists() {
+        for dir in env::split_paths(&path) {
+            if dir
+                .join(format!("hipcc{}", env::consts::EXE_SUFFIX))
+                .exists()
+            {
                 if let Some(parent) = dir.parent() {
                     return parent.to_path_buf();
                 }
@@ -241,11 +243,13 @@ fn build_rocm_ffis(out_dir: &PathBuf, rocm: &PathBuf, arch: &str) {
             format!("--offload-arch={arch}"),
             "-std=c++17".to_string(),
             "-O3".to_string(),
-            "-fPIC".to_string(),
             "-c".to_string(),
             "-o".to_string(),
             obj.display().to_string(),
         ]);
+        if !cfg!(windows) {
+            args.push("-fPIC".to_string());
+        }
         run(&args, &format!("hipcc {src}"));
         objects.push(obj);
     }
@@ -254,8 +258,9 @@ fn build_rocm_ffis(out_dir: &PathBuf, rocm: &PathBuf, arch: &str) {
     if lib.exists() {
         std::fs::remove_file(&lib).expect("remove stale libmoe.a");
     }
-    let ar = if rocm.join("lib/llvm/bin/llvm-ar").exists() {
-        rocm.join("lib/llvm/bin/llvm-ar").display().to_string()
+    let llvm_ar = rocm.join(format!("lib/llvm/bin/llvm-ar{}", env::consts::EXE_SUFFIX));
+    let ar = if llvm_ar.exists() {
+        llvm_ar.display().to_string()
     } else {
         "ar".to_string()
     };
@@ -285,6 +290,7 @@ fn build_rocm_ffis(out_dir: &PathBuf, rocm: &PathBuf, arch: &str) {
         }
         so_args.push(format!("-L{}/lib", rocm.display()));
         so_args.push("-lamdhip64".to_string());
+        so_args.extend(dll_exports(rocm, &objects));
         run(&so_args, "hipcc link of libmoe_hip.so");
         println!("cargo:rustc-env=CANDLE_MOE_HIP_PLUGIN={}", so.display());
     }
@@ -293,7 +299,34 @@ fn build_rocm_ffis(out_dir: &PathBuf, rocm: &PathBuf, arch: &str) {
     if env::var("CARGO_FEATURE_HIP_PLUGIN").is_err() {
         println!("cargo:rustc-link-lib=moe");
     }
-    println!("cargo:rustc-link-lib=stdc++");
+    if !cfg!(windows) {
+        println!("cargo:rustc-link-lib=stdc++");
+    }
+}
+
+/// Linker arguments that export the `extern "C"` entries of `objects` from a companion DLL:
+/// unlike an ELF shared object, a DLL exports nothing by default.
+fn dll_exports(rocm: &std::path::Path, objects: &[std::path::PathBuf]) -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let out = std::process::Command::new(rocm.join("lib/llvm/bin/llvm-nm"))
+        .args(["--defined-only", "--extern-only", "--format=just-symbols"])
+        .args(objects)
+        .output()
+        .expect("failed to run llvm-nm");
+    assert!(out.status.success(), "llvm-nm failed on the HIP objects");
+    let symbols = String::from_utf8_lossy(&out.stdout);
+    // C++ names are mangled with `?`, and nothing looks them up.
+    let names: std::collections::BTreeSet<&str> = symbols
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    let def = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("exports.def");
+    let names: Vec<&str> = names.into_iter().collect();
+    std::fs::write(&def, format!("EXPORTS\n{}\n", names.join("\n"))).expect("write exports.def");
+    vec![format!("-Wl,/DEF:{}", def.display())]
 }
 
 fn build_rocm(out_dir: &PathBuf, ptx_path: &PathBuf) {
